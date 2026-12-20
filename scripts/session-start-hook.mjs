@@ -1,37 +1,53 @@
 #!/usr/bin/env node
 /**
- * Antigravity 2.0 SessionStart Hook for Primary Theme Plugin
- * Reads the hook payload from stdin, triggers silent CSS injection into open
- * Antigravity 2.0 windows, and returns `{}` on stdout per the Hook Contract.
+ * Antigravity 2.0 SessionStart Sentinel Hook for Primary Theme Plugin
+ *
+ * Fast (<20ms), read-only check: drains stdin, verifies whether an active
+ * static patch was wiped (for example after an Antigravity app update),
+ * and only then emits a single user-visible markdown notice.
  */
 
-import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { inspectAppPatch, evaluateSentinelState } from '../patch-app.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cliPath = path.resolve(__dirname, '..', 'primary-cli.mjs');
 
-async function main() {
-  // Drain stdin so the parent hook runner never gets EPIPE
+async function drainStdin() {
   try {
     for await (const _chunk of process.stdin) {
-      // consume input
+      // consume input so parent hook runner never gets EPIPE
     }
   } catch {
     // ignore stdin errors
   }
+}
 
-  // Spawn `primary-cli.mjs apply` detached & silent so stdout stays strictly JSON `{}`
+async function main() {
+  await drainStdin();
+
   try {
-    const child = spawn(process.execPath, [cliPath, 'apply'], {
-      cwd: path.resolve(__dirname, '..'),
-      detached: true,
-      stdio: 'ignore',
-    });
-    child.unref();
+    const info = inspectAppPatch({ checkCodesign: false });
+    const result = evaluateSentinelState(info, cliPath);
+    if (result.notify && result.markdown) {
+      const payload = {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: '',
+              metadata: {
+                user_markdown: result.markdown,
+              },
+            },
+          },
+        ],
+      };
+      process.stdout.write(JSON.stringify(payload) + '\n');
+      return;
+    }
   } catch {
-    // ignore spawn errors so session start never fails
+    // Never fail session startup on sentinel inspection errors
   }
 
   process.stdout.write('{}\n');

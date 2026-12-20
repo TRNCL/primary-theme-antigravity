@@ -9,6 +9,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -24,24 +25,8 @@ const MODULES = [
   '06-sidebar-animations.css',
 ];
 
-export function buildTheme({ silent = false } = {}) {
-  fs.mkdirSync(DIST_DIR, { recursive: true });
-
-  const banner = [
-    '/*!',
-    ' * ═══════════════════════════════════════════════════════════════════════════',
-    ' * PRIMARY THEME FOR ANTIGRAVITY 2.0 (Plan C — Full CSS + Tactile UI Port)',
-    ' * Original Obsidian Theme by Cecilia May (https://github.com/primary-theme/obsidian)',
-    ' * Preset: Bauhaus Red (Light #BF3F36) / Bauhaus Yellow (Dark #F4B943)',
-    ' * Rainbow Sidebar: Enabled (6-Color Bauhaus Cycle)',
-    ` * Built: ${new Date().toISOString()}`,
-    ' * ═══════════════════════════════════════════════════════════════════════════',
-    ' */',
-    '',
-  ].join('\n');
-
-  const chunks = [banner];
-
+function readModuleChunks() {
+  const chunks = [];
   for (const file of MODULES) {
     const filePath = path.join(SRC_DIR, file);
     if (!fs.existsSync(filePath)) {
@@ -50,8 +35,41 @@ export function buildTheme({ silent = false } = {}) {
     const content = fs.readFileSync(filePath, 'utf8');
     chunks.push(content.trim(), '');
   }
+  return chunks;
+}
 
-  const fullCss = chunks.join('\n');
+function hashCssBody(sourceBody) {
+  return crypto.createHash('sha256').update(sourceBody, 'utf8').digest('hex').slice(0, 12);
+}
+
+/**
+ * Compute a deterministic 12-character SHA-256 content hash of src/*.css modules.
+ * Pure read-only with zero disk writes.
+ */
+export function computeSourceCssHash() {
+  return hashCssBody(readModuleChunks().join('\n'));
+}
+
+export function buildTheme({ silent = false } = {}) {
+  fs.mkdirSync(DIST_DIR, { recursive: true });
+
+  const moduleChunks = readModuleChunks();
+  const cssHash = hashCssBody(moduleChunks.join('\n'));
+
+  const banner = [
+    '/*!',
+    ' * ═══════════════════════════════════════════════════════════════════════════',
+    ' * PRIMARY THEME FOR ANTIGRAVITY 2.0 (Plan C — Full CSS + Tactile UI Port)',
+    ' * Original Obsidian Theme by Cecilia May (https://github.com/primary-theme/obsidian)',
+    ' * Preset: Bauhaus Red (Light #BF3F36) / Bauhaus Yellow (Dark #F4B943)',
+    ' * Rainbow Sidebar: Enabled (6-Color Bauhaus Cycle)',
+    ` * Content-Hash: ${cssHash}`,
+    ' * ═══════════════════════════════════════════════════════════════════════════',
+    ' */',
+    '',
+  ].join('\n');
+
+  const fullCss = [banner, ...moduleChunks].join('\n');
   const outCssPath = path.join(DIST_DIR, 'primary-antigravity.css');
   fs.writeFileSync(outCssPath, fullCss, 'utf8');
 
@@ -156,7 +174,7 @@ export function buildTheme({ silent = false } = {}) {
     console.log(`✔ Built ${outSeedsPath}`);
   }
 
-  return { fullCss, outCssPath, outJsPath, outSeedsPath };
+  return { fullCss, cssHash, outCssPath, outJsPath, outSeedsPath };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

@@ -1,4 +1,7 @@
 .DS_Store
 node_modules/
 dist/*.backup
+dist/backups/
+dist/patch-state.json
+dist/.asar-extract-tmp/
 *.log

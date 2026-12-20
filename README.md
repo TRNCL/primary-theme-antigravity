@@ -40,41 +40,82 @@
 
 ### Option 1: Install as an Antigravity 2.0 Plugin (Recommended)
 
-Clone this repository directly into your global Antigravity plugins directory:
+Clone this repository and link it into your global Antigravity plugins directory (or clone directly to `~/.gemini/config/plugins/primary-theme`):
 
 ```bash
-mkdir -p ~/.gemini/config/plugins
-git clone https://github.com/<your-username>/primary-theme-antigravity.git ~/.gemini/config/plugins/primary-theme
+git clone https://github.com/TRNCL/primary-theme-antigravity.git
+cd primary-theme-antigravity
+node ./primary-cli.mjs link-plugin
 ```
 
+Then apply the theme patch:
+
+```bash
+node ./primary-cli.mjs reapply
+```
+
+Restart Antigravity (`Cmd+Q` and reopen) to see the theme.
+
 Once installed:
-1. Restart Antigravity 2.0 (or enable **Primary Theme for Antigravity** under **Customizations → Plugins**).
-2. The bundled `SessionStart` hook (`hooks.json`) automatically injects the theme whenever a session starts.
+1. Enable **Primary Theme for Antigravity** under **Customizations → Plugins** if needed.
+2. The bundled `SessionStart` hook (`hooks.json`) runs a lightweight read-only update sentinel (<20ms) that alerts you only if an Antigravity update overwrote an active theme patch.
 3. You can also ask the agent in chat at any time:
-   - *"Apply Primary Theme to my current Antigravity 2.0 window"*
-   - *"Enable Primary Theme automatic background injection on app launch"*
-   - *"Remove Primary Theme"*
+   - *"Check Primary Theme status and diagnostics"*
+   - *"Reapply Primary Theme after an Antigravity update"*
+   - *"Restore default Antigravity styling"*
 
 ---
 
-### Option 2: Standalone CLI / Live Hot-Reload
+### Option 2: Standalone CLI / Optional Live Hot-Reload
 
 ```bash
-# 1. Immediately inject Primary Theme into all running Antigravity 2.0 windows:
-node ./primary-cli.mjs apply
+# Daily static app.asar patch workflow (no debug port required):
+node ./primary-cli.mjs status    # Inspect app patch status, backups & diagnostics
+node ./primary-cli.mjs reapply   # Build CSS, backup clean app.asar/Info.plist & patch
+node ./primary-cli.mjs restore   # Restore version-matched clean Antigravity backup
 
-# 2. (Optional) Watch src/*.css and hot-reload changes in <50ms:
-node ./primary-cli.mjs watch
-
-# 3. (Optional) Install macOS LaunchAgent to auto-inject on every app launch:
-node ./primary-cli.mjs autostart
-
-# 4. Copy self-contained snippet to macOS clipboard (for DevTools Console Cmd+V):
-node ./primary-cli.mjs copy
-
-# 5. Remove theme & restore default Antigravity appearance:
-node ./primary-cli.mjs remove
+# Optional CDP live hot-reload (requires launching Antigravity with --remote-debugging-port):
+node ./primary-cli.mjs apply     # Inject theme into running debuggable windows
+node ./primary-cli.mjs watch     # Watch src/*.css and hot-reload changes
+node ./primary-cli.mjs copy      # Copy self-contained snippet for DevTools Console
+node ./primary-cli.mjs remove    # Remove live-injected theme
 ```
+
+---
+
+## 🔄 Updating Antigravity (Why In-App Updates Fail)
+
+> [!WARNING]
+> **In-app updates (`Check for Updates` / auto-update) will fail while the static `app.asar` patch is applied.**
+
+### Why can't I update inside Antigravity?
+
+1. **Ad-hoc re-signing breaks Squirrel.Mac validation:** Under normal launch, Antigravity 2.0 does not open a CDP debug port, so the static patch injects CSS into `Contents/Resources/app.asar` (`dist/preload.js`), updates the `ElectronAsarIntegrity` SHA-256 hash in `Contents/Info.plist`, and re-signs `/Applications/Antigravity.app` with a local **ad-hoc** signature (`codesign --force --deep --sign -`).
+2. **Designated code requirement mismatch:** When Antigravity's built-in updater (**Squirrel.Mac** / **ShipIt**) downloads a new official release signed by Google's Developer ID, macOS validates the new bundle against the currently running app's **designated code requirement**. Because the patched app is ad-hoc signed rather than signed with Google's official Developer ID, validation fails with:
+   ```text
+   [AutoUpdater] Error: Code signature at URL .../com.google.antigravity.ShipIt/.../Antigravity.app/ did not pass validation: code failed to satisfy specified code requirement(s)
+   ```
+3. **Even after `restore`:** Running `node ./primary-cli.mjs restore` restores the original `app.asar` and `Info.plist`, but the app bundle remains ad-hoc signed until replaced by an officially signed, notarized build.
+
+### How to update cleanly (One-Click Script for macOS)
+
+Use the included one-click updater [`scripts/update-antigravity.command`](./scripts/update-antigravity.command) (you can double-click it in Finder or copy it to your Desktop):
+
+```bash
+# Optional dry-run check:
+./scripts/update-antigravity.command --check
+
+# Update Antigravity & automatically reapply Primary Theme:
+./scripts/update-antigravity.command
+```
+
+What it does:
+- Reuses Antigravity's cached `~/Library/Caches/com.google.antigravity/pending/Antigravity.zip` (with SHA-512 verification against `update-info.json`), or downloads the official package URL logged in `~/Library/Logs/Antigravity/main.log`.
+- Verifies the extracted new `Antigravity.app` official code signature (`codesign --verify --deep`).
+- Gracefully quits Antigravity, swaps `/Applications/Antigravity.app` atomically (rolling back on failure), clears quarantine attributes, and cleans up the pending cache.
+- Automatically runs `node primary-cli.mjs reapply` if `dist/patch-state.json` records `status: "installed"`, then relaunches Antigravity.
+
+*(Manual alternative: download the latest notarized build from [antigravity.google/releases](https://antigravity.google/releases), replace `/Applications/Antigravity.app`, and run `node ./primary-cli.mjs reapply`.)*
 
 ---
 
@@ -83,11 +124,12 @@ node ./primary-cli.mjs remove
 ```text
 primary-theme/
 ├── plugin.json                      # Antigravity 2.0 Plugin manifest
-├── hooks.json                       # SessionStart hook for automatic theme injection
+├── hooks.json                       # SessionStart update sentinel hook
 ├── assets/
 │   └── logo.svg                     # 3D Bauhaus toy block plugin icon
 ├── scripts/
-│   └── session-start-hook.mjs       # Hook runner (complies with Antigravity JSON stdout contract)
+│   ├── session-start-hook.mjs       # Read-only SessionStart update sentinel (<20ms)
+│   └── update-antigravity.command   # One-click macOS updater + automatic theme reapply
 ├── skills/
 │   └── primary-theme/
 │       └── SKILL.md                 # Agent skill for managing & customizing the theme via chat
@@ -103,8 +145,8 @@ primary-theme/
 │   ├── devtools-inject.js           # Self-contained console injection script
 │   └── theme-seeds.json             # Theme seed metadata
 ├── build.mjs                        # Zero-dependency CSS bundler
-├── primary-cli.mjs                  # Live CDP injector, watcher & LaunchAgent CLI
-├── patch-app.mjs                    # Optional static app.asar patcher with backup/restore
+├── primary-cli.mjs                  # Unified CLI (status/reapply/restore/link-plugin & optional CDP)
+├── patch-app.mjs                    # Version-safe app.asar inspector, backup/restore & patcher
 └── LICENSE                          # GNU General Public License v3.0 (GPL-3.0)
 ```
 

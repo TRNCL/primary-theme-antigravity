@@ -1,15 +1,18 @@
 #!/usr/bin/env node
 /**
- * Primary Theme CLI for Antigravity 2.0 (Plan C)
- * Zero-dependency live CSS injector, hot-reload watcher, and LaunchAgent manager.
+ * Primary Theme CLI for Antigravity 2.0
+ * Unified manager for static app.asar patching, diagnostics, plugin linking,
+ * CSS builds, and optional CDP live hot-reload.
  *
- * Commands:
- *   node primary-cli.mjs apply        Build & inject Primary theme into running Antigravity 2.0
- *   node primary-cli.mjs watch        Watch src/*.css and hot-reload changes in real time
- *   node primary-cli.mjs remove       Remove Primary theme from running Antigravity 2.0 windows
- *   node primary-cli.mjs copy         Copy DevTools console injection snippet to macOS clipboard
- *   node primary-cli.mjs autostart    Install macOS LaunchAgent for automatic injection on app launch
- *   node primary-cli.mjs unautostart  Remove macOS LaunchAgent
+ * Primary Commands:
+ *   node primary-cli.mjs status [--json]      Check patch, CSS freshness, backups, symlink & LaunchAgent
+ *   node primary-cli.mjs reapply              Build CSS & apply/refresh static app.asar patch
+ *   node primary-cli.mjs restore              Restore Antigravity from version-matched clean backup
+ *   node primary-cli.mjs link-plugin [--force] Symlink ~/.gemini/config/plugins/primary-theme to this repo
+ *   node primary-cli.mjs build                Compile src/*.css into dist/
+ *
+ * CDP / DevTools Live Mode (requires --remote-debugging-port):
+ *   node primary-cli.mjs apply | watch | remove | copy | autostart | unautostart
  */
 
 import fs from 'node:fs';
@@ -17,14 +20,21 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { execSync } from 'node:child_process';
+import { execSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { buildTheme } from './build.mjs';
+import {
+  inspectAppPatch,
+  installPatch,
+  restorePatch,
+  evaluateSentinelState,
+} from './patch-app.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = path.join(__dirname, 'src');
 const DIST_CSS = path.join(__dirname, 'dist', 'primary-antigravity.css');
 const DIST_JS = path.join(__dirname, 'dist', 'devtools-inject.js');
+const PLUGIN_LINK_PATH = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'primary-theme');
 
 const ACTIVE_PORT_FILES = [
   path.join(os.homedir(), 'Library', 'Application Support', 'Antigravity', 'DevToolsActivePort'),
@@ -311,7 +321,7 @@ async function executeAcrossAntigravityPages(expression, persistOnReload = true)
   const active = readDevToolsActivePort();
   if (!active) {
     throw new Error(
-      'Could not find Antigravity DevToolsActivePort. Please make sure Antigravity 2.0 is running.'
+      'Could not find Antigravity DevToolsActivePort. Antigravity does not enable CDP by default; use `node primary-cli.mjs reapply` for the persistent static patch, or launch Antigravity with --remote-debugging-port=0 for live CDP mode.'
     );
   }
 
@@ -399,8 +409,204 @@ async function executeAcrossAntigravityPages(expression, persistOnReload = true)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CLI Commands
+// Environment Diagnostics & Unified CLI Commands
 // ─────────────────────────────────────────────────────────────────────────────
+
+function inspectPluginLink() {
+  try {
+    const stat = fs.lstatSync(PLUGIN_LINK_PATH);
+    if (stat.isSymbolicLink()) {
+      const rawTarget = fs.readlinkSync(PLUGIN_LINK_PATH);
+      const resolvedTarget = path.resolve(path.dirname(PLUGIN_LINK_PATH), rawTarget);
+      const matchesRepo =
+        fs.existsSync(resolvedTarget) &&
+        fs.realpathSync(resolvedTarget) === fs.realpathSync(__dirname);
+      return {
+        state: matchesRepo ? 'linked' : 'different-target',
+        path: PLUGIN_LINK_PATH,
+        target: rawTarget,
+        resolvedTarget,
+      };
+    }
+    if (stat.isDirectory()) {
+      return { state: 'copy', path: PLUGIN_LINK_PATH, target: null, resolvedTarget: null };
+    }
+    return { state: 'other', path: PLUGIN_LINK_PATH, target: null, resolvedTarget: null };
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      return { state: 'missing', path: PLUGIN_LINK_PATH, target: null, resolvedTarget: null };
+    }
+    throw err;
+  }
+}
+
+function inspectLaunchAgent() {
+  const plistExists = fs.existsSync(LAUNCH_AGENT_PLIST);
+  const res = spawnSync('launchctl', ['list'], { encoding: 'utf8' });
+  let loaded = false;
+  let pid = null;
+
+  if (res.status === 0 && res.stdout) {
+    for (const line of res.stdout.split(/\r?\n/)) {
+      if (line.endsWith(`\t${LAUNCH_AGENT_LABEL}`) || line.includes(` ${LAUNCH_AGENT_LABEL}`)) {
+        loaded = true;
+        const firstCol = line.trim().split(/\s+/)[0];
+        if (firstCol && firstCol !== '-' && /^\d+$/.test(firstCol)) {
+          pid = Number(firstCol);
+        }
+        break;
+      }
+    }
+  }
+
+  return {
+    label: LAUNCH_AGENT_LABEL,
+    plistPath: LAUNCH_AGENT_PLIST,
+    plistExists,
+    loaded,
+    pid,
+  };
+}
+
+function cmdStatus({ json = false } = {}) {
+  const app = inspectAppPatch({ checkCodesign: true });
+  const pluginLink = inspectPluginLink();
+  const cdpPort = readDevToolsActivePort();
+  const cdp = cdpPort
+    ? { available: true, port: cdpPort.port, filePath: cdpPort.filePath }
+    : { available: false, port: null, filePath: null };
+  const launchAgent = inspectLaunchAgent();
+  const sentinel = evaluateSentinelState(app, path.join(__dirname, 'primary-cli.mjs'));
+
+  const report = {
+    repoRoot: __dirname,
+    app,
+    pluginLink,
+    cdp,
+    launchAgent,
+    sentinel,
+  };
+
+  if (json) {
+    console.log(JSON.stringify(report, null, 2));
+    return report;
+  }
+
+  console.log('\n🎨 Primary Theme for Antigravity — Status & Diagnostics\n');
+  console.log(`  Repo Root       : ${__dirname}`);
+  if (!app.appExists) {
+    console.log(`  Antigravity App : Missing (${app.appPath})`);
+  } else {
+    console.log(`  Antigravity App : v${app.appVersion || 'unknown'} (build ${app.appBuild || '?'}) [${app.appPath}]`);
+    const patchLabel = app.asar?.hasMarker ? 'Patched (active)' : 'Unpatched';
+    const freshnessNote = app.asar?.hasMarker
+      ? `${app.cssFreshness} | cssHash=${app.asar?.meta?.cssHash || 'legacy'} vs src=${app.sourceCssHash}`
+      : `src cssHash=${app.sourceCssHash}`;
+    console.log(`  Static Patch    : ${patchLabel} (${freshnessNote})`);
+    console.log(`  ASAR Integrity  : ${app.asar?.integrityMatches ? 'OK (matches Info.plist)' : 'MISMATCH'}`);
+    console.log(
+      `  Codesign        : ${app.codesign?.status || 'unknown'} (valid=${Boolean(app.codesign?.valid)})`
+    );
+  }
+
+  const stateLabel = app.patchState
+    ? `${app.patchState.status} (v${app.patchState.appVersion || '?'}, css=${app.patchState.cssHash || '?'}, at ${app.patchState.updatedAt})`
+    : 'none';
+  console.log(`  Patch State     : ${stateLabel}`);
+
+  const backupSummary = app.backups.length
+    ? app.backups
+        .map(
+          (b) =>
+            `v${b.version} (${b.isClean ? 'clean' : 'DIRTY'}, ${b.integrityMatches ? 'verified' : 'hash-mismatch'})`
+        )
+        .join(', ')
+    : 'none';
+  console.log(`  Backups         : ${backupSummary}`);
+
+  let linkLabel = pluginLink.state;
+  if (pluginLink.state === 'linked') linkLabel = `linked -> ${pluginLink.resolvedTarget}`;
+  else if (pluginLink.state === 'different-target')
+    linkLabel = `linked to OTHER target (${pluginLink.resolvedTarget})`;
+  else if (pluginLink.state === 'copy') linkLabel = `separate directory copy (not symlinked)`;
+  console.log(`  Plugin Link     : ${linkLabel} [${pluginLink.path}]`);
+
+  console.log(
+    `  CDP DevTools    : ${cdp.available ? `available (127.0.0.1:${cdp.port})` : 'not enabled (normal unless launched with --remote-debugging-port)'}`
+  );
+
+  const agentActive = launchAgent.plistExists || launchAgent.loaded;
+  const agentDetails = [
+    launchAgent.plistExists ? 'plist present' : 'no plist',
+    launchAgent.loaded ? `loaded${launchAgent.pid ? ` (PID ${launchAgent.pid})` : ''}` : 'unloaded',
+  ].join(', ');
+  console.log(`  LaunchAgent     : ${agentActive ? `active (${agentDetails})` : 'inactive'}`);
+
+  const hints = [];
+  if (sentinel.notify) {
+    hints.push('Antigravity is unpatched while patch-state expects installed -> run `node primary-cli.mjs reapply`.');
+  } else if (app.appExists && app.asar?.hasMarker && app.cssFreshness === 'stale') {
+    hints.push('Source CSS changed since last patch -> run `node primary-cli.mjs reapply` and restart Antigravity.');
+  } else if (app.appExists && app.asar?.hasMarker && app.cssFreshness === 'legacy') {
+    hints.push('App has a legacy inline patch without cssHash metadata -> run `node primary-cli.mjs reapply` to stamp metadata.');
+  }
+  if (pluginLink.state === 'copy') {
+    hints.push('Plugin folder is a separate copy -> run `node primary-cli.mjs link-plugin --force` after checking backups.');
+  } else if (pluginLink.state !== 'linked') {
+    hints.push('Plugin folder is not linked to this repo -> run `node primary-cli.mjs link-plugin`.');
+  }
+  if (agentActive && !cdp.available) {
+    hints.push('LaunchAgent watch daemon is active without CDP DevTools -> run `node primary-cli.mjs unautostart` to stop idle polling.');
+  }
+  if (app.appExists && app.asar?.hasMarker && !app.hasMatchingBackup) {
+    hints.push(`No clean backup stored for v${app.appVersion}. Keep official installer handy if you later want to restore without updating.`);
+  }
+
+  if (hints.length > 0) {
+    console.log('\n💡 Recommendations:');
+    for (const hint of hints) {
+      console.log(`   • ${hint}`);
+    }
+  } else {
+    console.log('\n✅ Everything looks healthy!');
+  }
+  console.log('');
+  return report;
+}
+
+function cmdLinkPlugin({ force = false } = {}) {
+  fs.mkdirSync(path.dirname(PLUGIN_LINK_PATH), { recursive: true });
+  const linkInfo = inspectPluginLink();
+
+  if (linkInfo.state === 'linked') {
+    console.log(`✅ Plugin is already symlinked: ${PLUGIN_LINK_PATH} -> ${__dirname}`);
+    return;
+  }
+
+  if (linkInfo.state === 'different-target') {
+    fs.unlinkSync(PLUGIN_LINK_PATH);
+    fs.symlinkSync(__dirname, PLUGIN_LINK_PATH);
+    console.log(`✅ Updated plugin symlink: ${PLUGIN_LINK_PATH} -> ${__dirname}`);
+    return;
+  }
+
+  if (linkInfo.state === 'copy' || linkInfo.state === 'other') {
+    if (!force) {
+      throw new Error(
+        `Refusing to remove existing directory/file at ${PLUGIN_LINK_PATH} without --force.\n` +
+          `   Please ensure any needed backups inside it are preserved first, then re-run:\n` +
+          `   node "${path.join(__dirname, 'primary-cli.mjs')}" link-plugin --force`
+      );
+    }
+    fs.rmSync(PLUGIN_LINK_PATH, { recursive: true, force: true });
+    fs.symlinkSync(__dirname, PLUGIN_LINK_PATH);
+    console.log(`✅ Replaced existing plugin copy with symlink: ${PLUGIN_LINK_PATH} -> ${__dirname}`);
+    return;
+  }
+
+  fs.symlinkSync(__dirname, PLUGIN_LINK_PATH);
+  console.log(`✅ Created plugin symlink: ${PLUGIN_LINK_PATH} -> ${__dirname}`);
+}
 
 async function cmdApply({ silent = false } = {}) {
   const { fullCss } = buildTheme({ silent });
@@ -519,38 +725,81 @@ function cmdAutostart() {
 }
 
 function cmdUnautostart() {
-  if (fs.existsSync(LAUNCH_AGENT_PLIST)) {
-    try {
-      execSync(`launchctl unload -w "${LAUNCH_AGENT_PLIST}" 2>/dev/null || true`);
-    } catch {
-      // ignore
+  const existed = fs.existsSync(LAUNCH_AGENT_PLIST);
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+
+  if (existed) {
+    if (uid !== null) {
+      spawnSync('launchctl', ['bootout', `gui/${uid}`, LAUNCH_AGENT_PLIST], { stdio: 'ignore' });
     }
+    spawnSync('launchctl', ['unload', '-w', LAUNCH_AGENT_PLIST], { stdio: 'ignore' });
+  }
+
+  spawnSync('launchctl', ['remove', LAUNCH_AGENT_LABEL], { stdio: 'ignore' });
+
+  if (existed) {
     fs.unlinkSync(LAUNCH_AGENT_PLIST);
-    console.log(`🗑️  Removed LaunchAgent: ${LAUNCH_AGENT_PLIST}`);
+    console.log(`🗑️  Unloaded & removed LaunchAgent: ${LAUNCH_AGENT_PLIST}`);
   } else {
-    console.log('ℹ️  No LaunchAgent installed.');
+    console.log('ℹ️  No LaunchAgent plist installed (ensured job is removed from launchctl).');
   }
 }
 
 function printHelp() {
   console.log(`
-Primary Theme CLI for Antigravity 2.0 (Plan C)
-Usage:
-  node primary-cli.mjs <command>
+Primary Theme CLI for Antigravity 2.0
 
-Commands:
-  apply        Build CSS and live-inject Primary Theme into all open Antigravity 2.0 windows
-  watch        Live-watch src/*.css and hot-reload changes in <50ms (+ auto-inject new windows)
-  remove       Remove Primary Theme from open Antigravity 2.0 windows immediately
-  copy         Copy one-paste DevTools console snippet to macOS clipboard (pbcopy)
-  autostart    Install macOS LaunchAgent to auto-inject Primary Theme in the background
-  unautostart  Uninstall macOS LaunchAgent
+Usage:
+  node primary-cli.mjs <command> [options]
+
+Primary Commands (Static app.asar Mode — Recommended):
+  status [--json]       Show Antigravity version, patch state, CSS freshness, backups, symlink & LaunchAgent
+  install | reapply     Build CSS and install/refresh static app.asar patch (requires app restart)
+  restore | uninstall   Restore original Antigravity app.asar from version-matching clean backup
+  link-plugin [--force] Symlink ~/.gemini/config/plugins/primary-theme to this repository
+  build                 Compile src/*.css into dist/
+
+CDP / DevTools Live Mode (requires launching Antigravity with --remote-debugging-port):
+  apply                 Live-inject Primary Theme into all open Antigravity windows via CDP
+  watch                 Live-watch src/*.css and hot-reload changes in <50ms (+ auto-inject new windows)
+  remove                Remove injected style element from open Antigravity windows via CDP
+  copy                  Copy one-paste DevTools console snippet to macOS clipboard (pbcopy)
+  autostart             Install macOS LaunchAgent running 'watch' in background
+  unautostart           Stop & uninstall macOS LaunchAgent
 `);
+}
+
+function runSync(fn) {
+  try {
+    fn();
+  } catch (err) {
+    console.error(`❌ ${err.message}`);
+    process.exit(1);
+  }
 }
 
 const cmd = process.argv[2] || 'help';
 
 switch (cmd) {
+  case 'status':
+  case 'doctor':
+    runSync(() => cmdStatus({ json: process.argv.includes('--json') }));
+    break;
+  case 'install':
+  case 'reapply':
+  case 'patch':
+    runSync(() => installPatch());
+    break;
+  case 'restore':
+  case 'uninstall':
+    runSync(() => restorePatch());
+    break;
+  case 'build':
+    runSync(() => buildTheme());
+    break;
+  case 'link-plugin':
+    runSync(() => cmdLinkPlugin({ force: process.argv.includes('--force') }));
+    break;
   case 'apply':
     cmdApply().catch((err) => {
       console.error(`❌ ${err.message}`);
